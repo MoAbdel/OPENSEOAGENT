@@ -1,0 +1,303 @@
+# repo: seo-advisory-agent
+# ├─ README.md
+# ├─ .env.example
+# ├─ requirements.txt
+# ├─ agent/
+# │  ├─ __init__.py
+# │  ├─ config.py
+# │  ├─ rubrics.py
+# │  ├─ parser.py
+# │  ├─ gsc.py
+# │  ├─ ga4.py
+# │  ├─ github.py
+# │  ├─ reporter.py
+# │  └─ run.py
+# └─ workflows/
+#    └─ weekly.yml
+
+# -------------------- requirements.txt --------------------
+openai>=1.40.0
+httpx>=0.27.0
+beautifulsoup4>=4.12.3
+lxml>=5.2.1
+python-dotenv>=1.0.1
+pydantic>=2.7.4
+jinja2>=3.1.4
+pandas>=2.2.2
+google-api-python-client>=2.133.0
+google-auth>=2.32.0
+google-analytics-data>=0.18.12
+
+# -------------------- .env.example --------------------
+OPENAI_API_KEY=sk-...
+OPENAI_MODEL=gpt-5.1
+SITE_ROOT=https://www.mothebroker.com
+SITEMAP_URL=https://www.mothebroker.com/sitemap.xml
+MAX_PAGES=50
+GITHUB_OWNER=your-username-or-org
+GITHUB_REPO=your-repo
+GITHUB_TOKEN=ghp_...
+GA4_PROPERTY_ID=XXXXXXXX
+GSC_SITE_URL=https://www.mothebroker.com/
+GOOGLE_APPLICATION_CREDENTIALS=/path/to/service-account.json
+
+# -------------------- agent/config.py --------------------
+from pydantic import BaseModel
+import os
+
+class Settings(BaseModel):
+    openai_api_key: str = os.getenv("OPENAI_API_KEY")
+    openai_model: str = os.getenv("OPENAI_MODEL", "gpt-5.1")
+    site_root: str = os.getenv("SITE_ROOT")
+    sitemap_url: str = os.getenv("SITEMAP_URL")
+    max_pages: int = int(os.getenv("MAX_PAGES", 50))
+    github_owner: str = os.getenv("GITHUB_OWNER")
+    github_repo: str = os.getenv("GITHUB_REPO")
+    github_token: str = os.getenv("GITHUB_TOKEN")
+    ga4_property_id: str = os.getenv("GA4_PROPERTY_ID")
+    gsc_site_url: str = os.getenv("GSC_SITE_URL")
+
+settings = Settings()
+
+# -------------------- agent/parser.py --------------------
+from bs4 import BeautifulSoup
+from urllib.parse import urljoin
+import re, json
+
+def parse_html(html: str, base_url: str):
+    soup = BeautifulSoup(html, "lxml")
+    title = (soup.title.string or "").strip() if soup.title else ""
+    meta_desc = ""
+    md = soup.find("meta", attrs={"name":"description"})
+    if md and md.get("content"): meta_desc = md["content"].strip()
+    h1 = soup.find("h1")
+    headings = [h.get_text(strip=True) for h in soup.find_all(["h1","h2","h3"])]
+    canonical = soup.find("link", rel="canonical")
+    canonical_href = canonical.get("href").strip() if canonical else None
+    images = [img.get("alt","" ).strip() for img in soup.find_all("img")]
+    links = []
+    for a in soup.find_all("a", href=True):
+        href = urljoin(base_url, a["href"]) 
+        text = a.get_text(strip=True)
+        links.append({"href": href, "text": text})
+    # JSON-LD blocks
+    jsonld = []
+    for script in soup.find_all("script", type="application/ld+json"):
+        try:
+            jsonld.append(json.loads(script.string))
+        except Exception:
+            continue
+    og = {m.get("property"):m.get("content") for m in soup.find_all("meta") if m.get("property"," ").startswith("og:")}
+    tw = {m.get("name"):m.get("content") for m in soup.find_all("meta") if str(m.get("name")).startswith("twitter:")}
+    return {
+        "title": title,
+        "meta_description": meta_desc,
+        "headings": headings,
+        "h1": h1.get_text(strip=True) if h1 else "",
+        "canonical": canonical_href,
+        "images": images,
+        "links": links,
+        "jsonld": jsonld,
+        "og": og,
+        "twitter": tw
+    }
+
+# -------------------- agent/rubrics.py --------------------
+from textwrap import shorten
+
+def score_onpage(data, primary_kw="", geo=""):
+    score=0
+    t=data["title"]; d=data["meta_description"]; h1=data["h1"]
+    if 40<=len(t)<=60 and (primary_kw.lower() in t.lower() or geo.lower() in t.lower()): score+=10
+    if 120<=len(d)<=155 and (primary_kw.lower() in d.lower() or geo.lower() in d.lower()): score+=10
+    if h1: score+=10
+    if primary_kw and data["headings"] and primary_kw.lower() in " ".join(data["headings"]).lower(): score+=5
+    if data["canonical"]: score+=5
+    if all(alt.strip() for alt in data["images"][0:5]): score+=5
+    if len([l for l in data["links"] if l["text"]])>=3: score+=15
+    score+=10 # uniqueness placeholder; wire your own checker
+    score+=10 # readability placeholder
+    if data["og"]: score+=10
+    return min(score,100)
+
+def score_geo(data, has_localbusiness=False, faq=False, internal_links=0, unique_city_copy=True, nap=True, has_map=False):
+    s=0
+    if has_localbusiness: s+=20
+    if unique_city_copy: s+=10
+    if nap: s+=15
+    if has_map: s+=10
+    if faq: s+=10
+    if internal_links>=3: s+=15
+    # reviews placeholder
+    s+=5
+    return min(s,100)
+
+# -------------------- agent/github.py --------------------
+import httpx, base64
+from .config import settings
+
+BASE="https://api.github.com"
+
+def create_issue(title:str, body:str, labels:list[str]=None):
+    headers={"Authorization": f"Bearer {settings.github_token}", "Accept":"application/vnd.github+json"}
+    r=httpx.post(f"{BASE}/repos/{settings.github_owner}/{settings.github_repo}/issues", json={"title":title, "body":body, "labels": labels or []}, headers=headers, timeout=60)
+    r.raise_for_status(); return r.json()
+
+# -------------------- agent/gsc.py --------------------
+from googleapiclient.discovery import build
+from google.oauth2 import service_account
+import datetime as dt
+
+SCOPES=["https://www.googleapis.com/auth/webmasters.readonly"]
+
+def gsc_clients(creds_path:str):
+    creds=service_account.Credentials.from_service_account_file(creds_path, scopes=SCOPES)
+    svc=build("searchconsole","v1", credentials=creds)
+    web=build("webmasters","v3", credentials=creds)
+    return svc, web
+
+def inspect_url(creds_path:str, site_url:str, url:str):
+    svc,_=gsc_clients(creds_path)
+    req={"inspectionUrl": url, "siteUrl": site_url, "languageCode":"en-US"}
+    return svc.urlInspection().index().inspect(body=req).execute()
+
+def search_analytics(creds_path:str, site_url:str, start:str, end:str, dimensions:list[str]):
+    _,web=gsc_clients(creds_path)
+    body={"startDate":start, "endDate":end, "dimensions":dimensions}
+    return web.searchanalytics().query(siteUrl=site_url, body=body).execute()
+
+# -------------------- agent/ga4.py --------------------
+from google.analytics.data_v1beta import BetaAnalyticsDataClient
+from google.analytics.data_v1beta.types import DateRange, Dimension, Metric, RunReportRequest
+import os
+
+def ga4_top_landing(property_id:str, days:int=28):
+    client=BetaAnalyticsDataClient()
+    req=RunReportRequest(
+        property=f"properties/{property_id}",
+        dimensions=[Dimension(name="pagePath")],
+        metrics=[Metric(name="sessions"), Metric(name="bounceRate")],
+        date_ranges=[DateRange(start_date=f"{days}daysAgo", end_date="today")],
+        limit=1000
+    )
+    return client.run_report(req)
+
+# -------------------- agent/reporter.py --------------------
+from jinja2 import Template
+import pandas as pd
+
+def executive_summary(template_vars:dict)->str:
+    tpl=Template("""
+**Week of:** {{ week }}
+
+**Top Wins**
+{% for w in wins %}- {{ w }}
+{% endfor %}
+
+**Top Risks**
+{% for r in risks %}- {{ r }}
+{% endfor %}
+
+**Actions (ordered)**
+{% for a in actions %}1) {{ a }}
+{% endfor %}
+""")
+    return tpl.render(**template_vars)
+
+# -------------------- agent/run.py --------------------
+import os, asyncio, httpx, datetime as dt
+from urllib.parse import urlparse
+from .config import settings
+from .parser import parse_html
+from .rubrics import score_onpage, score_geo
+from .github import create_issue
+from . import gsc, ga4
+
+async def fetch(client, url):
+    r=await client.get(url, timeout=30);
+    r.raise_for_status();
+    return r.text, str(r.url)
+
+async def read_sitemap(url):
+    async with httpx.AsyncClient(follow_redirects=True) as client:
+        xml=(await client.get(url, timeout=30)).text
+    from lxml import etree
+    root=etree.fromstring(xml.encode())
+    ns=root.nsmap.get(None)
+    urls=[loc.text for loc in root.findall(".//{%s}loc"%ns)]
+    return urls
+
+async def audit():
+    urls=await read_sitemap(settings.sitemap_url)
+    urls=urls[:settings.max_pages]
+    out=[]
+    async with httpx.AsyncClient(follow_redirects=True) as client:
+        for u in urls:
+            try:
+                html, final=await fetch(client,u)
+                data=parse_html(html, final)
+                on=score_onpage(data)
+                geo=score_geo(data)
+                out.append({"url":final, "onpage":on, "geo":geo, "title":data["title"], "h1":data["h1"], "has_jsonld": bool(data["jsonld"])})
+            except Exception as e:
+                out.append({"url":u, "error":str(e)})
+    return out
+
+def body_from_results(rows:list[dict]):
+    lines=["# Weekly SEO/GEO Advisory (Advisory Mode)", "", "| URL | On-Page | GEO | Title | H1 | JSON-LD |", "|---|---:|---:|---|---|---|"]
+    for r in rows:
+        if "error" in r:
+            lines.append(f"| {r['url']} | ERR | ERR |  |  |  |")
+        else:
+            lines.append(f"| {r['url']} | {r['onpage']} | {r['geo']} | {r['title'][:60]} | {r['h1'][:60]} | {"Yes" if r['has_jsonld'] else "No"} |")
+    lines.append("\n---\n")
+    lines.append("**Next steps**: Review low scores (<70), add LocalBusiness JSON‑LD, ensure internal links.")
+    return "\n".join(lines)
+
+if __name__=="__main__":
+    rows=asyncio.run(audit())
+    body=body_from_results(rows)
+    iso=create_issue(title=f"Weekly SEO/GEO Advisory – {dt.date.today().isoformat()}", body=body, labels=["seo","geo","advisory"]) 
+    print("Created issue:", iso.get("html_url"))
+
+# -------------------- workflows/weekly.yml --------------------
+name: Weekly SEO GEO Advisory
+on:
+  schedule:
+    - cron: '0 14 * * 1'  # 7:00 AM PT Mondays (14:00 UTC standard)
+  workflow_dispatch: {}
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install deps
+        run: |
+          python -m pip install -U pip
+          pip install -r requirements.txt
+      - name: Configure env
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_MODEL: gpt-5.1
+          SITE_ROOT: ${{ vars.SITE_ROOT }}
+          SITEMAP_URL: ${{ vars.SITEMAP_URL }}
+          MAX_PAGES: 50
+          GITHUB_OWNER: ${{ github.repository_owner }}
+          GITHUB_REPO: ${{ github.event.repository.name }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GA4_PROPERTY_ID: ${{ vars.GA4_PROPERTY_ID }}
+          GSC_SITE_URL: ${{ vars.GSC_SITE_URL }}
+          GOOGLE_APPLICATION_CREDENTIALS: ${{ secrets.GOOGLE_APPLICATION_CREDENTIALS }}
+        run: |
+          python - << 'PY'
+from agent.run import audit, body_from_results
+from agent.github import create_issue
+import datetime as dt
+rows=__import__('asyncio').run(audit())
+body=body_from_results(rows)
+create_issue(f"Weekly SEO/GEO Advisory – {dt.date.today().isoformat()}", body, ["seo","geo","advisory"]) 
+print("Issue opened")
+PY
